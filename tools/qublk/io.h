@@ -18,14 +18,22 @@ int
 qublk_io_log_fail(struct qublk_queue *q, struct qublk_io *io, int result, const char *fmt, ...)
 	__attribute__((format(printf, 4, 5)));
 
+// The queues and their buffers; nothing of the ublk device is needed yet
 int
 qublk_io_init(struct qublk_dev *dev);
+// Open /dev/ublkc<N> and map each queue's I/O descriptors
+int
+qublk_io_open(struct qublk_dev *dev);
 void
 qublk_io_fini(struct qublk_dev *dev);
 
+// The I/O threads and their rings, waiting for qublk_io_threads_fetch()
 int
-qublk_io_threads_start(struct qublk_dev *devs, uint32_t ndevs, const uint16_t *cpus,
-		       uint16_t ncpus, struct qublk_thread **threads, uint32_t *nthreads);
+qublk_io_threads_create(struct qublk_dev *devs, uint32_t ndevs, const uint16_t *cpus,
+			uint16_t ncpus, struct qublk_thread **threads, uint32_t *nthreads);
+// Once every device is opened: register its ublkc descriptor and send the FETCHes
+int
+qublk_io_threads_fetch(struct qublk_thread *threads, uint32_t nthreads);
 void
 qublk_io_threads_join(struct qublk_thread *threads, uint32_t nthreads);
 

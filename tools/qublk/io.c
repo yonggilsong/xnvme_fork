@@ -591,8 +591,6 @@ handle_ublk_cqe(struct qublk_thread *t, struct io_uring_cqe *cqe)
 static int
 queue_init(struct qublk_dev *dev, struct qublk_queue *q, int q_id)
 {
-	size_t stride = iod_stride();
-	off_t map_off;
 	int rc;
 
 	q->dev = dev;
@@ -604,15 +602,6 @@ queue_init(struct qublk_dev *dev, struct qublk_queue *q, int q_id)
 	q->xq = NULL;
 	q->thread = NULL;
 
-	q->iod_arr_bytes = page_round_up((size_t)q->depth * sizeof(struct ublksrv_io_desc));
-	map_off = (off_t)UBLKSRV_CMD_BUF_OFFSET + (off_t)q_id * (off_t)stride;
-	q->iod_arr = mmap(NULL, q->iod_arr_bytes, PROT_READ, MAP_SHARED, dev->ublkc_fd, map_off);
-	if (q->iod_arr == MAP_FAILED) {
-		fprintf(stderr, "mmap(iod dev%d q%d): %s\n", dev->dev_id, q_id, strerror(errno));
-		q->iod_arr = NULL;
-		return -errno;
-	}
-
 	q->ios = calloc(q->depth, sizeof(*q->ios));
 	if (!q->ios) {
 		return -ENOMEM;
@@ -621,7 +610,6 @@ queue_init(struct qublk_dev *dev, struct qublk_queue *q, int q_id)
 	for (uint16_t t = 0; t < q->depth; t++) {
 		q->ios[t].tag = t;
 		q->ios[t].q = q;
-		q->ios[t].iod = &q->iod_arr[t];
 		q->ios[t].buf = xnvme_buf_alloc(dev->xdev, io_buf_nbytes(dev));
 		if (!q->ios[t].buf) {
 			fprintf(stderr, "xnvme_buf_alloc(%zu): %s\n", io_buf_nbytes(dev),
@@ -635,6 +623,29 @@ queue_init(struct qublk_dev *dev, struct qublk_queue *q, int q_id)
 		fprintf(stderr, "xnvme_queue_init(dev%d q%d, %u): %s\n", dev->dev_id, q_id,
 			q->depth, strerror(-rc));
 		return rc;
+	}
+
+	return 0;
+}
+
+static int
+queue_map(struct qublk_dev *dev, struct qublk_queue *q)
+{
+	size_t stride = iod_stride();
+	off_t map_off;
+
+	q->iod_arr_bytes = page_round_up((size_t)q->depth * sizeof(struct ublksrv_io_desc));
+	map_off = (off_t)UBLKSRV_CMD_BUF_OFFSET + (off_t)q->q_id * (off_t)stride;
+	q->iod_arr = mmap(NULL, q->iod_arr_bytes, PROT_READ, MAP_SHARED, dev->ublkc_fd, map_off);
+	if (q->iod_arr == MAP_FAILED) {
+		fprintf(stderr, "mmap(iod dev%d q%d): %s\n", dev->dev_id, q->q_id,
+			strerror(errno));
+		q->iod_arr = NULL;
+		return -errno;
+	}
+
+	for (uint16_t t = 0; t < q->depth; t++) {
+		q->ios[t].iod = &q->iod_arr[t];
 	}
 
 	return 0;
@@ -669,7 +680,6 @@ queue_fini(struct qublk_dev *dev, struct qublk_queue *q)
 int
 qublk_io_init(struct qublk_dev *dev)
 {
-	char path[64];
 	int rc;
 
 	dev->queues = calloc(dev->nqueues, sizeof(*dev->queues));
@@ -677,26 +687,38 @@ qublk_io_init(struct qublk_dev *dev)
 		return -ENOMEM;
 	}
 
-	snprintf(path, sizeof(path), "/dev/ublkc%d", dev->dev_id);
-	dev->ublkc_fd = open(path, O_RDWR | O_CLOEXEC);
-	if (dev->ublkc_fd < 0) {
-		fprintf(stderr, "open(%s): %s\n", path, strerror(errno));
-		rc = -errno;
-		goto err;
-	}
-
 	for (uint16_t i = 0; i < dev->nqueues; i++) {
 		rc = queue_init(dev, &dev->queues[i], i);
 		if (rc < 0) {
-			goto err;
+			qublk_io_fini(dev);
+			return rc;
 		}
 	}
 
 	return 0;
+}
 
-err:
-	qublk_io_fini(dev);
-	return rc;
+int
+qublk_io_open(struct qublk_dev *dev)
+{
+	char path[64];
+	int rc;
+
+	snprintf(path, sizeof(path), "/dev/ublkc%d", dev->dev_id);
+	dev->ublkc_fd = open(path, O_RDWR | O_CLOEXEC);
+	if (dev->ublkc_fd < 0) {
+		fprintf(stderr, "open(%s): %s\n", path, strerror(errno));
+		return -errno;
+	}
+
+	for (uint16_t i = 0; i < dev->nqueues; i++) {
+		rc = queue_map(dev, &dev->queues[i]);
+		if (rc < 0) {
+			return rc;
+		}
+	}
+
+	return 0;
 }
 
 void
@@ -858,11 +880,40 @@ io_loop(struct qublk_thread *t)
 	}
 }
 
+/*
+ * Register the ublkc descriptors and send the initial FETCHes; until then the
+ * thread has only its ring, and qublk_io_threads_fetch() lets it go on once
+ * every device's /dev/ublkc<N> is open.
+ */
+static int
+thread_fetch(struct qublk_thread *t)
+{
+	int *fds;
+	int rc;
+
+	fds = calloc(t->nqueues, sizeof(*fds));
+	if (!fds) {
+		return -ENOMEM;
+	}
+
+	for (uint32_t i = 0; i < t->nqueues; i++) {
+		fds[i] = t->queues[i]->dev->ublkc_fd;
+	}
+
+	rc = io_uring_register_files(&t->ring, fds, t->nqueues);
+	free(fds);
+	if (rc < 0) {
+		fprintf(stderr, "io_uring_register_files(): %s\n", strerror(-rc));
+		return rc;
+	}
+
+	return submit_initial_fetches(t);
+}
+
 static void *
 io_thread_main(void *arg)
 {
 	struct qublk_thread *t = arg;
-	int *fds;
 	int rc;
 
 	if (t->cpu >= 0) {
@@ -877,29 +928,7 @@ io_thread_main(void *arg)
 	if (rc < 0) {
 		fprintf(stderr, "io_uring_queue_init(): %s\n", strerror(-rc));
 		t->init_rc = rc;
-		sem_post(t->io_ready);
-		return NULL;
-	}
-
-	fds = calloc(t->nqueues, sizeof(*fds));
-	if (!fds) {
-		t->init_rc = -ENOMEM;
-		sem_post(t->io_ready);
-		io_uring_queue_exit(&t->ring);
-		return NULL;
-	}
-
-	for (uint32_t i = 0; i < t->nqueues; i++) {
-		fds[i] = t->queues[i]->dev->ublkc_fd;
-	}
-
-	rc = io_uring_register_files(&t->ring, fds, t->nqueues);
-	free(fds);
-	if (rc < 0) {
-		fprintf(stderr, "io_uring_register_files(): %s\n", strerror(-rc));
-		t->init_rc = rc;
-		sem_post(t->io_ready);
-		io_uring_queue_exit(&t->ring);
+		sem_post(&t->ready);
 		return NULL;
 	}
 
@@ -907,13 +936,20 @@ io_thread_main(void *arg)
 	if (rc < 0) {
 		fprintf(stderr, "io_uring_register_ring_fd(): %s\n", strerror(-rc));
 		t->init_rc = rc;
-		sem_post(t->io_ready);
+		sem_post(&t->ready);
 		io_uring_queue_exit(&t->ring);
 		return NULL;
 	}
 
-	t->init_rc = submit_initial_fetches(t);
-	sem_post(t->io_ready);
+	sem_post(&t->ready);
+	sem_wait(&t->go);
+	if (!t->fetch) {
+		io_uring_queue_exit(&t->ring);
+		return NULL;
+	}
+
+	t->init_rc = thread_fetch(t);
+	sem_post(&t->ready);
 	if (t->init_rc == 0) {
 		io_loop(t);
 	}
@@ -922,13 +958,32 @@ io_thread_main(void *arg)
 	return NULL;
 }
 
+// Wait for the 'ready' of every thread that was created; the first failure
+static int
+threads_wait_ready(struct qublk_thread *thr, uint32_t nthr)
+{
+	int err = 0;
+
+	for (uint32_t i = 0; i < nthr; i++) {
+		if (!thr[i].tid) {
+			continue;
+		}
+
+		sem_wait(&thr[i].ready);
+		if (thr[i].init_rc < 0 && !err) {
+			err = thr[i].init_rc;
+		}
+	}
+
+	return err;
+}
+
 int
-qublk_io_threads_start(struct qublk_dev *devs, uint32_t ndevs, const uint16_t *cpus,
-		       uint16_t ncpus, struct qublk_thread **threads, uint32_t *nthreads)
+qublk_io_threads_create(struct qublk_dev *devs, uint32_t ndevs, const uint16_t *cpus,
+			uint16_t ncpus, struct qublk_thread **threads, uint32_t *nthreads)
 {
 	struct qublk_thread *thr;
-	sem_t io_ready;
-	uint32_t total = 0, nthr, started = 0;
+	uint32_t total = 0, nthr;
 	int rc, err = 0;
 
 	for (uint32_t d = 0; d < ndevs; d++) {
@@ -949,7 +1004,6 @@ qublk_io_threads_start(struct qublk_dev *devs, uint32_t ndevs, const uint16_t *c
 		uint32_t count = total / nthr + (i < total % nthr ? 1 : 0);
 
 		thr[i].cpu = ncpus ? cpus[i] : -1;
-		thr[i].io_ready = &io_ready;
 		thr[i].queues = calloc(count, sizeof(*thr[i].queues));
 		if (!thr[i].queues) {
 			qublk_io_threads_join(thr, nthr);
@@ -971,11 +1025,19 @@ qublk_io_threads_start(struct qublk_dev *devs, uint32_t ndevs, const uint16_t *c
 		}
 	}
 
-	if (sem_init(&io_ready, 0, 0) < 0) {
-		err = -errno;
-		fprintf(stderr, "sem_init: %s\n", strerror(errno));
-		qublk_io_threads_join(thr, nthr);
-		return err;
+	for (uint32_t i = 0; i < nthr; i++) {
+		if (sem_init(&thr[i].ready, 0, 0) < 0) {
+			err = -errno;
+		} else if (sem_init(&thr[i].go, 0, 0) < 0) {
+			err = -errno;
+			sem_destroy(&thr[i].ready);
+		}
+		if (err) {
+			fprintf(stderr, "sem_init: %s\n", strerror(-err));
+			qublk_io_threads_join(thr, nthr);
+			return err;
+		}
+		thr[i].sems = 1;
 	}
 
 	for (uint32_t i = 0; i < nthr; i++) {
@@ -986,30 +1048,14 @@ qublk_io_threads_start(struct qublk_dev *devs, uint32_t ndevs, const uint16_t *c
 			err = -rc;
 			break;
 		}
-
-		started++;
 	}
 
-	for (uint32_t i = 0; i < started; i++) {
-		sem_wait(&io_ready);
-	}
-
-	sem_destroy(&io_ready);
-
-	if (err == 0) {
-		for (uint32_t i = 0; i < nthr; i++) {
-			if (thr[i].init_rc < 0) {
-				err = thr[i].init_rc;
-				break;
-			}
-		}
+	rc = threads_wait_ready(thr, nthr);
+	if (!err) {
+		err = rc;
 	}
 
 	if (err < 0) {
-		for (uint32_t d = 0; d < ndevs; d++) {
-			devs[d].stop = 1;
-		}
-
 		qublk_io_threads_join(thr, nthr);
 		return err;
 	}
@@ -1017,6 +1063,18 @@ qublk_io_threads_start(struct qublk_dev *devs, uint32_t ndevs, const uint16_t *c
 	*threads = thr;
 	*nthreads = nthr;
 	return 0;
+}
+
+int
+qublk_io_threads_fetch(struct qublk_thread *threads, uint32_t nthreads)
+{
+	for (uint32_t i = 0; i < nthreads; i++) {
+		threads[i].fetch = 1;
+		threads[i].go_posted = 1;
+		sem_post(&threads[i].go);
+	}
+
+	return threads_wait_ready(threads, nthreads);
 }
 
 void
@@ -1027,9 +1085,20 @@ qublk_io_threads_join(struct qublk_thread *threads, uint32_t nthreads)
 	}
 
 	for (uint32_t i = 0; i < nthreads; i++) {
+		// A thread still waiting to send its FETCHes ends without them
+		if (threads[i].tid && !threads[i].go_posted) {
+			threads[i].go_posted = 1;
+			sem_post(&threads[i].go);
+		}
+
 		if (threads[i].tid) {
 			pthread_join(threads[i].tid, NULL);
 			threads[i].tid = 0;
+		}
+
+		if (threads[i].sems) {
+			sem_destroy(&threads[i].ready);
+			sem_destroy(&threads[i].go);
 		}
 
 		free(threads[i].queues);

@@ -16,6 +16,9 @@ int
 qublk_ctrl_get_features(struct qublk_dev *dev, uint64_t *features);
 int
 qublk_ctrl_add_dev(struct qublk_dev *dev);
+// The parameters SET_PARAMS sends, without sending them
+void
+qublk_ctrl_params(const struct qublk_dev *dev, struct ublk_params *params);
 int
 qublk_ctrl_set_params(struct qublk_dev *dev);
 int

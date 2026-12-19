@@ -205,28 +205,42 @@ qublk_ctrl_add_dev(struct qublk_dev *dev)
 	return 0;
 }
 
-int
-qublk_ctrl_set_params(struct qublk_dev *dev)
+void
+qublk_ctrl_params(const struct qublk_dev *dev, struct ublk_params *params)
 {
 	const struct xnvme_geo *geo = dev->geo;
 	uint8_t lba_shift = dev->lba_shift;
-	uint64_t dev_sectors_512 = geo->tbytes >> XNVME_UNIVERSAL_SECT_SH;
-	struct ublk_params params = {
-		.len = sizeof(params),
-		.types = UBLK_PARAM_TYPE_BASIC,
-		.basic =
-			{
-				.attrs = (dev->has_vwc ? UBLK_ATTR_VOLATILE_CACHE : 0) |
-					 ((dev->has_vwc && dev->has_fua) ? UBLK_ATTR_FUA : 0),
-				.logical_bs_shift = lba_shift,
-				.physical_bs_shift = dev->physical_bs_shift,
-				.io_opt_shift = dev->io_opt_shift,
-				.io_min_shift = dev->io_min_shift,
-				.chunk_sectors = dev->chunk_sectors,
-				.max_sectors = dev->max_io_buf >> XNVME_UNIVERSAL_SECT_SH,
-				.dev_sectors = dev_sectors_512,
-			},
-	};
+
+	memset(params, 0, sizeof(*params));
+	params->len = sizeof(*params);
+	params->types = UBLK_PARAM_TYPE_BASIC;
+	params->basic.attrs = (dev->has_vwc ? UBLK_ATTR_VOLATILE_CACHE : 0) |
+			      ((dev->has_vwc && dev->has_fua) ? UBLK_ATTR_FUA : 0);
+	params->basic.logical_bs_shift = lba_shift;
+	params->basic.physical_bs_shift = dev->physical_bs_shift;
+	params->basic.io_opt_shift = dev->io_opt_shift;
+	params->basic.io_min_shift = dev->io_min_shift;
+	params->basic.chunk_sectors = dev->chunk_sectors;
+	params->basic.max_sectors = dev->max_io_buf >> XNVME_UNIVERSAL_SECT_SH;
+	params->basic.dev_sectors = geo->tbytes >> XNVME_UNIVERSAL_SECT_SH;
+
+	// Sent when either op is served; a zero limit keeps that op away. The
+	// kernel requires a granularity, and one segment for a discard limit
+	if (dev->has_dsm || dev->has_write_zeroes) {
+		params->types |= UBLK_PARAM_TYPE_DISCARD;
+		params->discard.discard_granularity = 1u << lba_shift;
+		params->discard.max_discard_sectors = dev->max_discard_sectors;
+		params->discard.max_discard_segments = 1;
+		params->discard.max_write_zeroes_sectors = dev->max_write_zeroes_sectors;
+	}
+
+	qublk_zoned_set_params(dev, params);
+}
+
+int
+qublk_ctrl_set_params(struct qublk_dev *dev)
+{
+	struct ublk_params params;
 	struct ublksrv_ctrl_cmd cmd = {
 		.dev_id = (uint32_t)dev->dev_id,
 		.queue_id = (uint16_t)-1,
@@ -234,17 +248,7 @@ qublk_ctrl_set_params(struct qublk_dev *dev)
 		.len = sizeof(params),
 	};
 
-	// Sent when either op is served; a zero limit keeps that op away. The
-	// kernel requires a granularity, and one segment for a discard limit
-	if (dev->has_dsm || dev->has_write_zeroes) {
-		params.types |= UBLK_PARAM_TYPE_DISCARD;
-		params.discard.discard_granularity = 1u << lba_shift;
-		params.discard.max_discard_sectors = dev->max_discard_sectors;
-		params.discard.max_discard_segments = 1;
-		params.discard.max_write_zeroes_sectors = dev->max_write_zeroes_sectors;
-	}
-
-	qublk_zoned_set_params(dev, &params);
+	qublk_ctrl_params(dev, &params);
 
 	return ctrl_uring_cmd(dev->ctrl_fd, UBLK_U_CMD_SET_PARAMS, &cmd);
 }

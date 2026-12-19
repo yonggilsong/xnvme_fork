@@ -306,8 +306,9 @@ dev_init(struct qublk_dev *dev, uint32_t want_max_io)
 	return 0;
 }
 
+// What can fail before the ublk device is touched: the kernel's features, the queues
 static int
-dev_add(struct qublk_dev *dev, const char *be)
+dev_prepare(struct qublk_dev *dev)
 {
 	uint64_t feat = 0;
 	int rc;
@@ -338,6 +339,14 @@ dev_add(struct qublk_dev *dev, const char *be)
 		return -ENOSYS;
 	}
 
+	return qublk_io_init(dev);
+}
+
+static int
+dev_add(struct qublk_dev *dev, const char *be)
+{
+	int rc;
+
 	rc = qublk_ctrl_add_dev(dev);
 	if (rc < 0) {
 		qublk_zoned_add_failed(dev, rc);
@@ -357,7 +366,7 @@ dev_add(struct qublk_dev *dev, const char *be)
 		return rc;
 	}
 
-	return qublk_io_init(dev);
+	return qublk_io_open(dev);
 }
 
 static void
@@ -1020,6 +1029,19 @@ sub_serve(struct xnvme_cli *cli)
 	pthread_sigmask(SIG_BLOCK, &blk, NULL);
 
 	for (uint32_t d = 0; d < ndevs; d++) {
+		err = dev_prepare(&devs[d]);
+		if (err) {
+			goto teardown;
+		}
+	}
+
+	err = qublk_io_threads_create(devs, ndevs, cli->args.cpus, cli->args.ncpus, &threads,
+				      &nthreads);
+	if (err) {
+		goto teardown;
+	}
+
+	for (uint32_t d = 0; d < ndevs; d++) {
 		err = dev_add(&devs[d], be);
 		if (err) {
 			goto teardown;
@@ -1032,8 +1054,7 @@ sub_serve(struct xnvme_cli *cli)
 		dev_add_cuse(&devs[d]);
 	}
 
-	err = qublk_io_threads_start(devs, ndevs, cli->args.cpus, cli->args.ncpus, &threads,
-				     &nthreads);
+	err = qublk_io_threads_fetch(threads, nthreads);
 	if (err) {
 		goto teardown;
 	}

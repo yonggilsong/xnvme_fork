@@ -76,7 +76,11 @@ struct qublk_thread {
 	struct io_uring ring;
 	struct qublk_queue **queues;
 	uint32_t nqueues;
-	sem_t *io_ready;
+	sem_t ready;       ///< Posted once the ring is set up, and again once the FETCHes are sent
+	sem_t go;          ///< Posted to send the FETCHes, or, with 'fetch' clear, to end
+	uint8_t sems;      ///< 'ready' and 'go' are initialized
+	uint8_t go_posted; ///< 'go' was posted
+	uint8_t fetch;     ///< Send the FETCHes on 'go'
 	pthread_t tid;
 	int init_rc;
 };
