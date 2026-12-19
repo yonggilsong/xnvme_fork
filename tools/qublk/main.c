@@ -38,16 +38,44 @@
 #define QUBLK_LEFTOVER_LIVE_MARGIN_MS 5000   ///< Added to the device's io_timeout
 #define QUBLK_LEFTOVER_LIVE_DEFAULT_MS 35000 ///< When io_timeout cannot be read
 #define QUBLK_ENOTSUPP 524 ///< The kernel's ENOTSUPP, for an unknown command on older kernels
+#define QUBLK_END_RECOVERY_MS 5000 ///< END_USER_RECOVERY waits for the FETCHes at most this long
 
 enum {
-	QUBLK_LEFTOVER_NONE,  ///< No device with the identifier
-	QUBLK_LEFTOVER_FOUND, ///< A leftover to delete
-	QUBLK_LEFTOVER_GOING, ///< Deleted already, and kept until /dev/ublkb<N> is closed
+	QUBLK_LEFTOVER_NONE,    ///< No device with the identifier
+	QUBLK_LEFTOVER_FOUND,   ///< A leftover to delete
+	QUBLK_LEFTOVER_GOING,   ///< Deleted already, and kept until /dev/ublkb<N> is closed
+	QUBLK_LEFTOVER_RECOVER, ///< A device of a crashed server to take over (--user-recovery)
+	QUBLK_LEFTOVER_STOPPED, ///< A stopped user-recovery device, classified as any other
 };
+
+// The flags qublk sets on ADD_DEV; a device to take over has exactly these
+#define QUBLK_F_OWN                                                                         \
+	(UBLK_F_CMD_IOCTL_ENCODE | UBLK_F_USER_COPY | UBLK_F_ZONED | UBLK_F_USER_RECOVERY | \
+	 UBLK_F_USER_RECOVERY_REISSUE)
+
+/*
+ * The flags the kernel sets on ADD_DEV by itself: URING_CMD_COMP_IN_TASK (on
+ * every kernel), PER_IO_DAEMON (6.16), BUF_REG_OFF_DAEMON (6.17) and
+ * SAFE_STOP_DEV (7.x). The bits up to 19 are those of the 7.2 headers; the
+ * ones from bit 20 are left to the kernel as well. Any other flag is a
+ * feature of another ublk server.
+ */
+#define QUBLK_F_KERNEL                                                                      \
+	(UBLK_F_URING_CMD_COMP_IN_TASK | UBLK_F_PER_IO_DAEMON | UBLK_F_BUF_REG_OFF_DAEMON | \
+	 UBLK_F_SAFE_STOP_DEV | ~((1ULL << 20) - 1))
 
 static void
 sigusr1_noop(int XNVME_UNUSED(sig))
 {
+}
+
+static uint64_t
+now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
 static int
@@ -339,13 +367,71 @@ dev_prepare(struct qublk_dev *dev)
 		return -ENOSYS;
 	}
 
+	// Kept for clarity: user recovery (6.1) predates UBLK_F_CMD_IOCTL_ENCODE
+	// (6.4), so a kernel that passed the check above has it
+	if ((dev->flags & UBLK_F_USER_RECOVERY) && !(feat & UBLK_F_USER_RECOVERY)) {
+		xnvme_cli_perr("Failed: --user-recovery: kernel lacks UBLK_F_USER_RECOVERY",
+			       -ENOSYS);
+		return -ENOSYS;
+	}
+
+	// Before 6.15, START_USER_RECOVERY after a takeover that sent the FETCHes
+	// of only some queues dereferences a queue without a daemon and oopses;
+	// STOP_DEV is safe there. The kernel fix (728cbac5fe21) has no feature
+	// flag, and UBLK_F_QUIESCE (6.16) is the first one after it
+	dev->stop_unserved = dev->take_over && !(feat & UBLK_F_QUIESCE);
+
 	return qublk_io_init(dev);
+}
+
+/*
+ * START_USER_RECOVERY of a quiesced device, in place of ADD_DEV and
+ * SET_PARAMS. It fails with EBUSY while the previous server's /dev/ublkc<N>
+ * is being released, shortly after the device is quiesced, so that is
+ * retried for a bounded time; past it, another server has the device.
+ * /dev/ublkc<N> opens only after it: before 6.15 the kernel refuses the
+ * command while the device is open, and maps the I/O descriptors for a new
+ * server only after it.
+ */
+static int
+dev_take_over(struct qublk_dev *dev)
+{
+	uint64_t start = now_ms();
+	int id = dev->dev_id;
+	int rc;
+
+	for (;;) {
+		rc = qublk_ctrl_start_recovery(dev);
+		if (rc != -EBUSY || now_ms() - start >= QUBLK_LEFTOVER_BOUND_MS) {
+			break;
+		}
+		usleep(QUBLK_LEFTOVER_POLL_US);
+	}
+	if (rc == -EBUSY) {
+		fprintf(stderr, "qublk: dev id=%d: in use by another ublk server\n", id);
+		return -EEXIST;
+	}
+	if (rc < 0) {
+		fprintf(stderr,
+			"qublk: dev id=%d: START_USER_RECOVERY: %s; the device cannot be taken "
+			"over, remove it with 'xnvme qublk del --dev-id %d'\n",
+			id, strerror(-rc), id);
+		return rc;
+	}
+
+	dev->taking_over = 1;
+
+	return qublk_io_open(dev);
 }
 
 static int
 dev_add(struct qublk_dev *dev, const char *be)
 {
 	int rc;
+
+	if (dev->take_over) {
+		return dev_take_over(dev);
+	}
 
 	rc = qublk_ctrl_add_dev(dev);
 	if (rc < 0) {
@@ -385,6 +471,18 @@ dev_add_cuse(struct qublk_dev *dev)
 }
 
 static void
+dev_print_ready(const struct qublk_dev *dev)
+{
+	if (dev->cuse) {
+		fprintf(stderr,
+			"qublk: /dev/ublkb%d and /dev/ublkb%d-nvme ready (Ctrl-C to stop)\n",
+			dev->dev_id, dev->dev_id);
+	} else {
+		fprintf(stderr, "qublk: /dev/ublkb%d ready (Ctrl-C to stop)\n", dev->dev_id);
+	}
+}
+
+static void
 devs_teardown(struct qublk_dev *devs, uint32_t ndevs, struct qublk_thread *threads,
 	      uint32_t nthreads)
 {
@@ -394,6 +492,29 @@ devs_teardown(struct qublk_dev *devs, uint32_t ndevs, struct qublk_thread *threa
 		// aborts the pending FETCHes, which is what makes the threads exit
 		if (devs[d].started) {
 			qublk_ctrl_stop_dev(&devs[d]);
+		}
+
+		// A takeover that failed is never deleted: the device keeps its
+		// requests and mounts for another one, unless the kernel would oops
+		// on that (see dev_prepare()); STOP_DEV then fails the requests
+		if (devs[d].taking_over && devs[d].stop_unserved) {
+			qublk_ctrl_stop_dev(&devs[d]);
+			fprintf(stderr,
+				"qublk: dev id=%d: the takeover failed; stopped the device, as "
+				"this kernel cannot take it over again; serve it again to create "
+				"it anew, or remove it with 'xnvme qublk del --dev-id %d'\n",
+				devs[d].dev_id, devs[d].dev_id);
+		} else if (devs[d].taking_over) {
+			// Without STOP_DEV the requests keep coming, and serving them
+			// would hold up the join; they are dropped instead, and the
+			// kernel handles them on the close of /dev/ublkc<N> as on a
+			// crash. Set before 'stop', for the threads' drain
+			devs[d].abandon = 1;
+			fprintf(stderr,
+				"qublk: dev id=%d: the takeover failed; the device is left to "
+				"take over again, or remove it with 'xnvme qublk del --dev-id "
+				"%d'\n",
+				devs[d].dev_id, devs[d].dev_id);
 		}
 
 		devs[d].stop = 1;
@@ -604,15 +725,6 @@ uris_check_nsid(char **uris, struct xnvme_dev **xdevs, uint32_t n)
 	return 0;
 }
 
-static uint64_t
-now_ms(void)
-{
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
-}
-
 // Opened read-write as the server does; the descriptor, else the negated errno
 static int
 ublkc_probe(int dev_id)
@@ -647,6 +759,82 @@ leftover_live_bound_ms(int dev_id)
 }
 
 /*
+ * Classify a device created with user recovery, from the sample 'info'. It is
+ * never opened while quiesced: on 6.18, closing /dev/ublkc<N> of a quiesced
+ * device runs the kernel's no-server path again. Without
+ * --user-recovery it is refused. Quiesced, it is taken over; whether a live
+ * server has it shows at START_USER_RECOVERY, which fails while
+ * /dev/ublkc<N> is open. Live, a server has it, or, before 6.15, the kernel
+ * has yet to end the requests of a crashed one and quiesce it; open tells
+ * the two apart, and the latter is waited for as in leftover_classify().
+ * Stopped, it cannot be taken over, and is classified as any other device.
+ */
+static int
+recovery_classify(struct qublk_dev *ctl, struct ublksrv_ctrl_dev_info *info, uint64_t start,
+		  bool take_over)
+{
+	uint64_t live_bound = 0;
+	int id = ctl->dev_id;
+	int rc;
+
+	if (!take_over) {
+		fprintf(stderr,
+			"qublk: dev id=%d: created with user recovery, not deleted; serve it with "
+			"--user-recovery to take it over, or remove it with 'xnvme qublk del "
+			"--dev-id %d'\n",
+			id, id);
+		return -EEXIST;
+	}
+
+	for (;;) {
+		if (!(info->flags & UBLK_F_USER_RECOVERY) || info->state == UBLK_S_DEV_DEAD) {
+			return QUBLK_LEFTOVER_STOPPED;
+		}
+		if (info->state != UBLK_S_DEV_LIVE) {
+			return QUBLK_LEFTOVER_RECOVER;
+		}
+
+		rc = ublkc_probe(id);
+		if (rc == -ENOENT) {
+			return QUBLK_LEFTOVER_GOING;
+		}
+		if (rc == -EBUSY) {
+			if (now_ms() - start >= QUBLK_LEFTOVER_BOUND_MS) {
+				fprintf(stderr,
+					"qublk: dev id=%d: in use by another ublk server\n", id);
+				return -EEXIST;
+			}
+		} else if (rc < 0) {
+			fprintf(stderr, "qublk: dev id=%d: open(/dev/ublkc%d): %s\n", id, id,
+				strerror(-rc));
+			return rc;
+		} else {
+			close(rc);
+			if (!live_bound) {
+				live_bound = leftover_live_bound_ms(id);
+			}
+			if (now_ms() - start >= live_bound) {
+				fprintf(stderr,
+					"qublk: dev id=%d: the requests of the previous server "
+					"did not time out within %llu s\n",
+					id, (unsigned long long)(live_bound + 999) / 1000);
+				return -EBUSY;
+			}
+		}
+		usleep(QUBLK_LEFTOVER_POLL_US);
+
+		rc = qublk_ctrl_get_dev_info(ctl, info);
+		if (rc == -ENODEV) {
+			return QUBLK_LEFTOVER_NONE;
+		}
+		if (rc < 0) {
+			fprintf(stderr, "qublk: dev id=%d: GET_DEV_INFO: %s\n", id, strerror(-rc));
+			return rc;
+		}
+	}
+}
+
+/*
  * Classify the ublk device with the identifier of 'ctl' from samples of
  * GET_DEV_INFO and an open of /dev/ublkc<N>; no descriptor is held between
  * samples. The open fails with EBUSY while a server has it. DEAD and open
@@ -657,7 +845,7 @@ leftover_live_bound_ms(int dev_id)
  * 6.15); it is waited for, and never deleted.
  */
 static int
-leftover_classify(struct qublk_dev *ctl, uint64_t start, int *fd)
+leftover_classify(struct qublk_dev *ctl, uint64_t start, bool take_over, int *fd)
 {
 	struct ublksrv_ctrl_dev_info info;
 	uint64_t live_bound = 0;
@@ -678,11 +866,10 @@ leftover_classify(struct qublk_dev *ctl, uint64_t start, int *fd)
 
 		// Before the open: closing it may act on a quiesced device
 		if (info.flags & UBLK_F_USER_RECOVERY) {
-			fprintf(stderr,
-				"qublk: dev id=%d: created with user recovery, not deleted; "
-				"remove it with 'xnvme qublk del --dev-id %d'\n",
-				id, id);
-			return -EEXIST;
+			rc = recovery_classify(ctl, &info, start, take_over);
+			if (rc != QUBLK_LEFTOVER_STOPPED) {
+				return rc;
+			}
 		}
 
 		rc = ublkc_probe(id);
@@ -791,15 +978,110 @@ leftover_delete(struct qublk_dev *ctl, int fd, uint64_t start)
 	return 0;
 }
 
+static void
+mismatch_add(char *what, size_t len, bool differs, const char *name)
+{
+	if (differs) {
+		snprintf(what + strlen(what), len - strlen(what), "%s%s", *what ? ", " : "", name);
+	}
+}
+
+// Whether the parameter type 'type' differs between what serve sends and what the device has
+static bool
+params_differ(const struct ublk_params *want, const struct ublk_params *got, uint32_t type,
+	      const void *want_p, const void *got_p, size_t len)
+{
+	if ((want->types & type) != (got->types & type)) {
+		return true;
+	}
+
+	return (want->types & type) && memcmp(want_p, got_p, len);
+}
+
+/*
+ * The device to take over keeps what ADD_DEV and SET_PARAMS gave it, so it is
+ * taken over only by a serve that would create it the same way: the same
+ * queues, depth and I/O size, the same flags of qublk (see QUBLK_F_KERNEL for
+ * the others), and the same parameters. Those are compared whole, but for
+ * what GET_PARAMS adds: the DEVT type and its numbers, and a length that is
+ * that of the headers the device was created with.
+ */
+static int
+recovery_match(struct qublk_dev *ctl, const struct qublk_dev *dev)
+{
+	const uint32_t known = UBLK_PARAM_TYPE_BASIC | UBLK_PARAM_TYPE_DISCARD |
+			       UBLK_PARAM_TYPE_ZONED | UBLK_PARAM_TYPE_DEVT;
+	struct ublksrv_ctrl_dev_info info;
+	struct ublk_params want, got;
+	char what[64] = "";
+	int id = ctl->dev_id;
+	int rc;
+
+	rc = qublk_ctrl_get_dev_info(ctl, &info);
+	if (rc < 0) {
+		fprintf(stderr, "qublk: dev id=%d: GET_DEV_INFO: %s\n", id, strerror(-rc));
+		return rc;
+	}
+	rc = qublk_ctrl_get_params(ctl, &got);
+	if (rc < 0) {
+		fprintf(stderr, "qublk: dev id=%d: GET_PARAMS: %s\n", id, strerror(-rc));
+		return rc;
+	}
+
+	if ((info.flags & ~(QUBLK_F_OWN | QUBLK_F_KERNEL)) || (got.types & ~known)) {
+		fprintf(stderr,
+			"qublk: dev id=%d: created by another ublk server, not taken over; "
+			"remove it with 'xnvme qublk del --dev-id %d'\n",
+			id, id);
+		return -EEXIST;
+	}
+
+	qublk_ctrl_params(dev, &want);
+	got.types &= ~UBLK_PARAM_TYPE_DEVT;
+
+	mismatch_add(what, sizeof(what),
+		     params_differ(&want, &got, UBLK_PARAM_TYPE_BASIC, &want.basic, &got.basic,
+				   sizeof(want.basic)),
+		     "basic");
+	mismatch_add(what, sizeof(what),
+		     params_differ(&want, &got, UBLK_PARAM_TYPE_DISCARD, &want.discard,
+				   &got.discard, sizeof(want.discard)),
+		     "discard");
+#ifdef QUBLK_ZONED_ENABLED
+	mismatch_add(what, sizeof(what),
+		     params_differ(&want, &got, UBLK_PARAM_TYPE_ZONED, &want.zoned, &got.zoned,
+				   sizeof(want.zoned)),
+		     "zoned");
+#else
+	mismatch_add(what, sizeof(what), got.types & UBLK_PARAM_TYPE_ZONED, "zoned");
+#endif
+	// Against the number asked for: the kernel caps it at the CPU count
+	mismatch_add(what, sizeof(what), info.nr_hw_queues != dev->nqueues, "queues");
+	mismatch_add(what, sizeof(what), info.queue_depth != dev->qdepth, "depth");
+	mismatch_add(what, sizeof(what), info.max_io_buf_bytes != dev->max_io_buf, "max_io");
+	mismatch_add(what, sizeof(what), (info.flags & QUBLK_F_OWN) != dev->flags, "flags");
+	if (*what) {
+		fprintf(stderr,
+			"qublk: dev id=%d: does not match this serve: %s; serve it with the "
+			"options and the namespace it was created with\n",
+			id, what);
+		return -EEXIST;
+	}
+
+	return 0;
+}
+
 /*
  * A server that is killed leaves its ublk device behind, and ADD_DEV of the
  * same identifier fails with EEXIST until it is deleted. Classify every
- * device before deleting any, so a failure changes nothing; a failure while
- * deleting may follow deleted devices. A device created with user recovery,
- * possibly by another ublk server, is left alone.
+ * device, and match every one to take over, before deleting any, so a
+ * failure changes nothing; a failure while deleting may follow deleted
+ * devices. A device created with user recovery, possibly by another ublk
+ * server, is left alone unless 'take_over'; it is then taken over, or
+ * deleted as any other once stopped.
  */
 static int
-devs_clear_leftovers(struct qublk_dev *devs, uint32_t ndevs)
+devs_clear_leftovers(struct qublk_dev *devs, uint32_t ndevs, bool take_over)
 {
 	struct qublk_dev ctl = {
 		.ctrl_fd = -1,
@@ -828,16 +1110,31 @@ devs_clear_leftovers(struct qublk_dev *devs, uint32_t ndevs)
 	start = now_ms();
 	for (uint32_t d = 0; d < ndevs; d++) {
 		ctl.dev_id = devs[d].dev_id;
-		err = leftover_classify(&ctl, start, &lo[d].fd);
+		err = leftover_classify(&ctl, start, take_over, &lo[d].fd);
 		if (err < 0) {
 			goto out;
 		}
 		lo[d].kind = err;
 	}
 
+	for (uint32_t d = 0; d < ndevs; d++) {
+		if (lo[d].kind != QUBLK_LEFTOVER_RECOVER) {
+			continue;
+		}
+		ctl.dev_id = devs[d].dev_id;
+		err = recovery_match(&ctl, &devs[d]);
+		if (err < 0) {
+			goto out;
+		}
+	}
+
 	err = 0;
 	start = now_ms();
 	for (uint32_t d = 0; d < ndevs; d++) {
+		if (lo[d].kind == QUBLK_LEFTOVER_RECOVER) {
+			devs[d].take_over = 1;
+			continue;
+		}
 		if (lo[d].kind == QUBLK_LEFTOVER_NONE) {
 			continue;
 		}
@@ -915,6 +1212,12 @@ sub_serve(struct xnvme_cli *cli)
 	if (cli->given[XNVME_CLI_OPT_MAX_IO_BYTES] &&
 	    want_max_io < (uint32_t)sysconf(_SC_PAGESIZE)) {
 		xnvme_cli_perr("Error: --max-io-bytes must be at least the page size", -EINVAL);
+		return -EINVAL;
+	}
+
+	// Without an identifier, a later serve has no device to look for
+	if (cli->args.user_recovery && !cli->given[XNVME_CLI_OPT_DEV_ID]) {
+		xnvme_cli_perr("Error: --user-recovery requires --dev-id", -EINVAL);
 		return -EINVAL;
 	}
 
@@ -1003,6 +1306,15 @@ sub_serve(struct xnvme_cli *cli)
 		if (err) {
 			goto teardown;
 		}
+
+		// A zoned device does not reissue: a zone write that reached the
+		// device before the server died would be written again; it fails
+		if (cli->args.user_recovery) {
+			devs[d].flags |= UBLK_F_USER_RECOVERY;
+			if (!devs[d].zoned) {
+				devs[d].flags |= UBLK_F_USER_RECOVERY_REISSUE;
+			}
+		}
 	}
 
 	setvbuf(stderr, NULL, _IOLBF, 0);
@@ -1017,7 +1329,7 @@ sub_serve(struct xnvme_cli *cli)
 
 	// Before SIGINT and SIGTERM are blocked, so they still end its bounded waits
 	if (cli->given[XNVME_CLI_OPT_DEV_ID]) {
-		err = devs_clear_leftovers(devs, ndevs);
+		err = devs_clear_leftovers(devs, ndevs, cli->args.user_recovery);
 		if (err) {
 			goto teardown;
 		}
@@ -1060,20 +1372,39 @@ sub_serve(struct xnvme_cli *cli)
 	}
 
 	for (uint32_t d = 0; d < ndevs; d++) {
+		if (devs[d].take_over) {
+			err = qublk_ctrl_end_recovery(&devs[d], QUBLK_END_RECOVERY_MS);
+			if (err) {
+				fprintf(stderr, "qublk: dev id=%d: END_USER_RECOVERY: %s\n",
+					devs[d].dev_id,
+					err == -ETIME ? "not every FETCH arrived in time"
+						      : strerror(-err));
+				goto teardown;
+			}
+			continue;
+		}
+
 		err = qublk_ctrl_start_dev(&devs[d]);
 		if (err) {
 			goto teardown;
 		}
 
 		devs[d].started = 1;
-		if (devs[d].cuse) {
+		dev_print_ready(&devs[d]);
+	}
+
+	// Only now are the devices taken over this serve's to stop and delete:
+	// a failure before leaves them all to another takeover
+	for (uint32_t d = 0; d < ndevs; d++) {
+		if (devs[d].take_over) {
+			devs[d].taking_over = 0;
+			devs[d].added = 1;
+			devs[d].started = 1;
 			fprintf(stderr,
-				"qublk: /dev/ublkb%d and /dev/ublkb%d-nvme ready (Ctrl-C to "
-				"stop)\n",
-				devs[d].dev_id, devs[d].dev_id);
-		} else {
-			fprintf(stderr, "qublk: /dev/ublkb%d ready (Ctrl-C to stop)\n",
+				"qublk: dev id=%d: took over the ublk device of a server that is "
+				"gone\n",
 				devs[d].dev_id);
+			dev_print_ready(&devs[d]);
 		}
 	}
 
@@ -1146,6 +1477,7 @@ static struct xnvme_cli_sub g_subs[] = {
 			{XNVME_CLI_OPT_NO_CUSE, XNVME_CLI_LFLG},
 			{XNVME_CLI_OPT_USER_COPY, XNVME_CLI_LFLG},
 			{XNVME_CLI_OPT_ALL_NAMESPACES, XNVME_CLI_LFLG},
+			{XNVME_CLI_OPT_USER_RECOVERY, XNVME_CLI_LFLG},
 			{XNVME_CLI_OPT_ORCH_TITLE, XNVME_CLI_SKIP},
 			{XNVME_CLI_OPT_BE, XNVME_CLI_LOPT},
 			{XNVME_CLI_OPT_HOMI_ID, XNVME_CLI_LOPT},

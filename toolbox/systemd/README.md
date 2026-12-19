@@ -20,6 +20,12 @@ crash under load on a kernel before 6.15, the node of the dead server stays
 until its requests time out (30 s by default), so the unit reports started
 before the new server is ready.
 
+With `--user-recovery` in `QUBLK_OPTS`, the automatic restart after a crash
+takes the device over instead, so mounts and open files on `/dev/ublkb<N>`
+carry on; their I/O waits until then. The node never goes away, so the unit
+reports started before the takeover is done. `systemctl stop` and `systemctl
+restart` still delete the device and end its mounts.
+
 The build installs both files by default where systemd is present, which
 `-Dsystemd=disabled` turns off and `-Dsystemd_unitdir=` relocates. Setup,
 multiple instances, and probing a running server are documented under

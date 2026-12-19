@@ -28,10 +28,18 @@ qublk_ctrl_stop_dev(struct qublk_dev *dev);
 int
 qublk_ctrl_del_dev(struct qublk_dev *dev);
 
-// These two do not print a failure of the command itself; the caller reports it
+// These do not print a failure of the command itself; the caller reports it
 int
 qublk_ctrl_get_dev_info(struct qublk_dev *dev, struct ublksrv_ctrl_dev_info *info);
 int
 qublk_ctrl_del_dev_async(struct qublk_dev *dev);
+int
+qublk_ctrl_get_params(struct qublk_dev *dev, struct ublk_params *params);
+int
+qublk_ctrl_start_recovery(struct qublk_dev *dev);
+
+// END_USER_RECOVERY, cancelled after 'timeout_ms' with -ETIME; failures not printed
+int
+qublk_ctrl_end_recovery(struct qublk_dev *dev, unsigned int timeout_ms);
 
 #endif

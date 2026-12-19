@@ -544,6 +544,8 @@ dispatch(struct qublk_queue *q, struct qublk_io *io)
 	return 0;
 }
 
+#define QUBLK_CQE_DROPPED 1 ///< handle_ublk_cqe() dropped the request of an abandoned device
+
 static int
 handle_ublk_cqe(struct qublk_thread *t, struct io_uring_cqe *cqe)
 {
@@ -561,6 +563,11 @@ handle_ublk_cqe(struct qublk_thread *t, struct io_uring_cqe *cqe)
 
 	q = t->queues[slot];
 	io = &q->ios[tag];
+
+	if (cqe->res == UBLK_IO_RES_OK && q->dev->abandon) {
+		// Left to the kernel, uncommitted (see devs_teardown())
+		return QUBLK_CQE_DROPPED;
+	}
 
 	if (cqe->res == UBLK_IO_RES_OK) {
 		// A new request; a retry below keeps the flag (see qublk_io_log_fail())
@@ -749,6 +756,8 @@ qublk_io_fini(struct qublk_dev *dev)
 static int
 submit_initial_fetches(struct qublk_thread *t)
 {
+	struct io_uring_cqe *cqe;
+	unsigned head;
 	int rc;
 
 	for (uint32_t i = 0; i < t->nqueues; i++) {
@@ -768,6 +777,24 @@ submit_initial_fetches(struct qublk_thread *t)
 	if (rc < 0) {
 		fprintf(stderr, "io_uring_submit(initial FETCHs): %s\n", strerror(-rc));
 		return rc;
+	}
+
+	// A FETCH the kernel refuses completes within the submit, as for a tag or
+	// queue the device does not have, with a negative res; without this check
+	// END_USER_RECOVERY would wait for that FETCH. From 6.15 a request may
+	// also arrive after the last FETCH, before END_USER_RECOVERY; that one is
+	// left for io_loop()
+	io_uring_for_each_cqe(&t->ring, head, cqe)
+	{
+		uint64_t slot = cqe->user_data >> 16;
+
+		if (cqe->res < 0) {
+			struct qublk_queue *q = t->queues[slot < t->nqueues ? slot : 0];
+
+			fprintf(stderr, "FETCH(dev%d q%d t%u): %s\n", q->dev->dev_id, q->q_id,
+				(unsigned int)(uint16_t)cqe->user_data, strerror(-cqe->res));
+			return cqe->res;
+		}
 	}
 
 	return 0;
@@ -819,19 +846,22 @@ static unsigned
 thread_reap(struct qublk_thread *t)
 {
 	struct io_uring_cqe *cqe;
-	unsigned head, count = 0;
+	unsigned head, count = 0, seen = 0;
 
 	io_uring_for_each_cqe(&t->ring, head, cqe)
 	{
 		// Dispatch rather than discard; STOP_DEV waits on requests
 		// in flight, and one delivered after 'stop' was set would
-		// otherwise never be committed
-		handle_ublk_cqe(t, cqe);
-		count++;
+		// otherwise never be committed. A dropped request is no
+		// activity: the drain ends once the rest are committed
+		if (handle_ublk_cqe(t, cqe) != QUBLK_CQE_DROPPED) {
+			count++;
+		}
+		seen++;
 	}
 
-	if (count) {
-		io_uring_cq_advance(&t->ring, count);
+	if (seen) {
+		io_uring_cq_advance(&t->ring, seen);
 	}
 
 	return count;

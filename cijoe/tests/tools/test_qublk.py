@@ -136,10 +136,11 @@ def test_del_leftover(cijoe, device, be_opts, cli_args):
 CLEANUP_LINE = "deleted a leftover ublk device whose server is gone"
 
 
-def _serve_killed(uri, be):
+def _serve_killed(uri, be, args="", before_kill=()):
     """
-    Shell lines serving --dev-id 0 from 'uri' and SIGKILLing the server once
-    the device is up, leaving the device behind; the log is in $log
+    Shell lines serving --dev-id 0 from 'uri', running 'before_kill', and
+    SIGKILLing the server once the device is up, leaving the device behind;
+    the log is in $log
 
     The readiness steps are those of test_del_leftover, for the same reason:
     a server killed while the kernel still scans the new disk hangs.
@@ -150,34 +151,36 @@ def _serve_killed(uri, be):
         "modprobe ublk_drv || echo MODPROBE-FAILED",
         f"if [ -b {UBLK_NODE} ]; then echo PREEXISTING-DEVICE; exit 1; fi",
         "log=$(mktemp)",
-        f"xnvme qublk serve {uri} --be {be} --dev-id 0 > $log 2>&1 &",
+        f"xnvme qublk serve {uri} --be {be} --dev-id 0 {args} > $log 2>&1 &",
         "pid=$!",
         f"for i in $(seq 1 50); do [ -b {UBLK_NODE} ] && break; sleep 0.2; done",
         f"if [ ! -b {UBLK_NODE} ]; then echo MISSING-DEVICE; cat $log; "
         "kill -INT $pid 2>/dev/null; exit 1; fi",
         "udevadm settle --timeout=10 || true",
         f"blockdev --getsize64 {UBLK_NODE} > /dev/null",
+        *before_kill,
         "kill -KILL $pid",
         "wait $pid 2>/dev/null",
     ]
 
 
-def _serve_again(uri, be, log, rc="rc"):
+def _serve_again(uri, be, log, rc="rc", args="", payload=()):
     """
-    Shell lines serving --dev-id 0 again into 'log', reading the device, and
-    stopping it with SIGINT; a failure sets '$rc' to 1
+    Shell lines serving --dev-id 0 again into 'log', reading the device,
+    running 'payload', and stopping it with SIGINT; a failure sets '$rc' to 1
     """
 
     ready = f"[ -b {UBLK_NODE} ] && grep -q ' ready (Ctrl-C' {log}"
 
     return [
-        f"xnvme qublk serve {uri} --be {be} --dev-id 0 > {log} 2>&1 &",
+        f"xnvme qublk serve {uri} --be {be} --dev-id 0 {args} > {log} 2>&1 &",
         "pid=$!",
         f"for i in $(seq 1 50); do {ready} && break; sleep 0.2; done",
         f"if {ready}; then "
         f"dd if={UBLK_NODE} of=/dev/null bs=1M count=32 iflag=direct status=none "
         f"|| {{ echo DD-FAILED; {rc}=1; }}; "
         f"else echo MISSING-DEVICE-AFTER-RESTART; {rc}=1; fi",
+        *payload,
         "kill -INT $pid 2>/dev/null",
         "wait $pid",
         "for i in $(seq 1 25); do [ -c /dev/ublkc0 ] || break; sleep 0.2; done",
@@ -266,6 +269,92 @@ def test_serve_leftover_held(cijoe, device, be_opts, cli_args):
         *_serve_again(uri, be, "$log3"),
         "cat $log $log2 $log3",
         "rm -f $log $log2 $log3",
+        "exit $rc",
+    ]
+    _run_script(cijoe, lines)
+
+
+TAKEOVER_LINE = "took over the ublk device of a server that is gone"
+
+
+@xnvme_parametrize(labels=["nvm"], opts=["be"])
+def test_serve_user_recovery(cijoe, device, be_opts, cli_args):
+    """
+    With --user-recovery, a 'serve' after SIGKILL takes the device over: the
+    node stays, and a descriptor opened before the crash reads the same data
+    """
+
+    uri, be = device["uri"], be_opts["be"]
+    # The holder opens the node before the kill, as a mount or an application
+    # would, and reads through that very descriptor only after the takeover:
+    # 'dd' reads its stdin, a duplicate of it. It runs as a function in the
+    # background, so neither this shell nor the next serve has the descriptor.
+    holder = [
+        "before=$(mktemp)",
+        "after=$(mktemp)",
+        "go=$(mktemp -u)",
+        f"dd if=/dev/urandom of={UBLK_NODE} bs=1M count=4 oflag=direct status=none",
+        f"dd if={UBLK_NODE} of=$before bs=1M count=4 iflag=direct status=none",
+        f"hold() {{ exec 3< {UBLK_NODE}; "
+        "while [ ! -e $go ]; do sleep 0.1; done; "
+        "timeout 20 dd of=$after bs=1M count=4 iflag=direct status=none <&3; "
+        "echo $? > $go.rc; }",
+        "hold &",
+        "holder=$!",
+        'trap "kill $holder 2>/dev/null; rm -f $before $after $go $go.rc" EXIT',
+        "for i in $(seq 1 50); do"
+        f' [ "$(readlink /proc/$holder/fd/3)" = "{UBLK_NODE}" ] && break; sleep 0.1; done',
+    ]
+    lines = _serve_killed(uri, be, "--user-recovery", before_kill=holder) + [
+        "rc=0",
+        "log2=$(mktemp)",
+        "sleep 1",
+        f"[ -b {UBLK_NODE} ] || {{ echo NODE-GONE-AFTER-KILL; rc=1; }}",
+        *_serve_again(
+            uri,
+            be,
+            "$log2",
+            args="--user-recovery",
+            # Without a takeover the read would wait on the device for good
+            payload=[
+                f'if grep -q "{TAKEOVER_LINE}" $log2; then',
+                "touch $go",
+                "wait $holder",
+                '[ "$(cat $go.rc 2>/dev/null)" = 0 ] || { echo HOLDER-READ-FAILED; rc=1; }',
+                "cmp $before $after || { echo DATA-DIFFERS; rc=1; }",
+                "else echo MISSING-TAKEOVER; rc=1; fi",
+            ],
+        ),
+        f'if grep -q "{CLEANUP_LINE}" $log2; then echo DELETED-NOT-TAKEN-OVER; rc=1; fi',
+        "cat $log $log2",
+        "rm -f $log $log2",
+        "exit $rc",
+    ]
+    _run_script(cijoe, lines)
+
+
+@xnvme_parametrize(labels=["nvm"], opts=["be"])
+def test_serve_user_recovery_refused(cijoe, device, be_opts, cli_args):
+    """
+    A 'serve' without --user-recovery fails on a device created with it, and
+    leaves the device; qublk_teardown() deletes it
+    """
+
+    uri, be = device["uri"], be_opts["be"]
+    lines = _serve_killed(uri, be, "--user-recovery") + [
+        "rc=0",
+        "log2=$(mktemp)",
+        f"timeout -s INT 10 xnvme qublk serve {uri} --be {be} --dev-id 0 > $log2 2>&1",
+        "rc2=$?",
+        "echo plain serve exit $rc2",
+        "if [ $rc2 -eq 0 ] || [ $rc2 -eq 124 ]; then echo PLAIN-SERVE-NOT-REFUSED; rc=1; fi",
+        'grep -q "dev id=0: created with user recovery, not deleted; serve it with '
+        '--user-recovery" $log2 || { echo MISSING-REFUSAL; rc=1; }',
+        f'if grep -q "{CLEANUP_LINE}" $log2; then echo RECOVERY-DEVICE-DELETED; rc=1; fi',
+        f"[ -b {UBLK_NODE} ] || {{ echo NODE-GONE; rc=1; }}",
+        "[ -c /dev/ublkc0 ] || { echo DEVICE-GONE; rc=1; }",
+        "cat $log $log2",
+        "rm -f $log $log2",
         "exit $rc",
     ]
     _run_script(cijoe, lines)

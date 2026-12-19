@@ -41,6 +41,30 @@
 #define UBLK_U_CMD_DEL_DEV_ASYNC _IOR('u', 0x14, struct ublksrv_ctrl_cmd)
 #endif
 
+// Flags of newer kernels for older headers, compared against the flags of a
+// device to take over; only GET_FEATURES says whether the kernel has them
+#ifndef UBLK_F_URING_CMD_COMP_IN_TASK
+#define UBLK_F_URING_CMD_COMP_IN_TASK (1ULL << 1)
+#endif
+#ifndef UBLK_F_ZONED
+#define UBLK_F_ZONED (1ULL << 8)
+#endif
+#ifndef UBLK_F_QUIESCE
+#define UBLK_F_QUIESCE (1ULL << 12)
+#endif
+#ifndef UBLK_F_PER_IO_DAEMON
+#define UBLK_F_PER_IO_DAEMON (1ULL << 13)
+#endif
+#ifndef UBLK_F_BUF_REG_OFF_DAEMON
+#define UBLK_F_BUF_REG_OFF_DAEMON (1ULL << 14)
+#endif
+#ifndef UBLK_F_SAFE_STOP_DEV
+#define UBLK_F_SAFE_STOP_DEV (1ULL << 17)
+#endif
+#ifndef UBLK_PARAM_TYPE_ZONED
+#define UBLK_PARAM_TYPE_ZONED (1 << 3)
+#endif
+
 struct qublk_dev;
 struct qublk_queue;
 struct qublk_thread;
@@ -114,6 +138,11 @@ struct qublk_dev {
 	uint8_t started;
 	uint8_t add_retry; ///< ADD_DEV retries EEXIST: serve just deleted the device with this id
 
+	// Taking over the device of a crashed server (--user-recovery, main.c)
+	uint8_t take_over;     ///< START_USER_RECOVERY and END_USER_RECOVERY replace ADD_DEV
+	uint8_t taking_over;   ///< Between START_USER_RECOVERY and the end of serve setup
+	uint8_t stop_unserved; ///< STOP_DEV the device if the takeover fails
+
 	// Zoned serving (zoned.c); the geometry is in 512 B sectors and valid when 'zoned'
 	uint8_t zoned;
 	uint32_t zone_sectors;
@@ -123,6 +152,7 @@ struct qublk_dev {
 	uint32_t max_append_sectors;
 	struct qublk_queue *queues;
 	volatile sig_atomic_t stop;
+	volatile sig_atomic_t abandon; ///< Drop new requests: a failed takeover leaves the device
 
 	uint8_t cuse;                   ///< Set while /dev/ublkb<dev_id>-nvme is served
 	struct xnvme_cuse cuse_session; ///< The CUSE session serving it

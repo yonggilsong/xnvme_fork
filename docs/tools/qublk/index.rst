@@ -78,6 +78,44 @@ By default, each queue is served by a thread of its own. With ``--cpumask`` or
 ``--cpulist``, a thread is pinned to each given CPU and the queues are spread
 evenly across them.
 
+With ``--user-recovery``, which needs ``--dev-id``, the devices are created
+with ``UBLK_F_USER_RECOVERY``, and a ``serve`` started with the same command
+after a crash takes them over instead of creating them anew:
+``/dev/ublkb<N>`` stays, and mounts and open file descriptors carry on. It
+prints ``took over the ublk device of a server that is gone``. Until then, I/O
+to the device waits; requests the dead server had in flight are sent again,
+except on a zoned namespace, where they fail with ``EIO``, as may writes queued
+behind them in the same zone (a zone report, reset or finish lets that zone be
+written again). Before kernel 6.15, a crash under load leaves the device live
+until the kernel times out the requests in flight
+(``/sys/block/ublkb<N>/queue/io_timeout``, 30 s by default), and ``serve``
+waits for that, up to the timeout plus 5 s.
+
+This covers a crash only: ``SIGINT``, ``SIGTERM``, ``systemctl stop`` and
+``systemctl restart`` still stop and delete the device, which ends its mounts.
+A device is taken over only by a ``serve`` that would create it the same way:
+the same ``--nqueues``, ``--qdepth``, ``--max-io-bytes`` and ``--user-copy``,
+and a namespace with the same block size, capacity and limits. Otherwise it
+fails with ``does not match this serve`` and the parts that differ, and the
+device is left as it was; serve it again with the options and the namespace
+it was created with. Every device is checked before any is taken over. A ublk
+device does not record its namespace, so another namespace of the same shape,
+such as a second namespace of the same size on the same controller, is taken
+over without notice. A device created with user recovery by another ublk
+server is refused with ``created by another ublk server``. A device stopped
+rather than crashed is deleted and created anew, as described under
+:ref:`sec-tools-qublk-del`.
+
+A takeover that fails after it started leaves every device ``serve`` was
+taking over as a crash would, its I/O waiting, for another takeover or for
+``del``. Before kernel 6.15, a second takeover of such a device can crash the
+kernel, so on kernels before 6.16, which ``serve`` cannot tell apart from 6.15,
+it stops the device instead: its pending requests fail, and the next ``serve``
+creates it anew. A crash of ``serve`` itself in the few milliseconds
+between the start of a takeover and the last of its queues being served is
+not guarded against: before 6.15, the next takeover of that device can crash
+the kernel.
+
 .. literalinclude:: qublk_serve_usage.out
    :language: bash
 
@@ -93,6 +131,10 @@ Example — every active namespace of a controller via uPCIe, as
 ``/dev/ublkb0``, ``/dev/ublkb1``, and so on::
 
    xnvme qublk serve 0000:01:00.0 --be upcie --all-namespaces --dev-id 0
+
+Example — a device that the next ``serve`` takes over after a crash::
+
+   xnvme qublk serve 0000:01:00.0 --be upcie --dev-id 0 --user-recovery
 
 Example — four devices via uPCIe, served by two CPUs::
 
@@ -226,9 +268,17 @@ follow devices already deleted. It waits, or fails, in these cases:
   holder.
 
 ``del`` is still needed for a device created with user recovery
-(``UBLK_F_USER_RECOVERY``), which ``serve`` refuses to delete; on kernels
-before 6.9, which lack ``DEL_DEV_ASYNC``; and for a device served without
-``--dev-id``, since a new ``serve`` then gets another identifier.
+(``UBLK_F_USER_RECOVERY``) that is not to be taken over: ``serve`` without
+``--user-recovery`` refuses it with ``created with user recovery``, and
+nothing ends the I/O that waits on it until it is taken over or deleted.
+Without a mount, ``del`` fails that I/O and deletes the device within about
+0.1 s. With ``/dev/ublkb<N>`` mounted, the waiting I/O fails at once as well,
+so the filesystem sees errors (ext4 aborts its journal), but ``del`` itself
+returns only once the filesystem is unmounted. After a crash under load
+before kernel 6.15, ``del`` also waits until the kernel has timed out the
+requests in flight. ``del`` is also needed on
+kernels before 6.9, which lack ``DEL_DEV_ASYNC``, and for a device served
+without ``--dev-id``, since a new ``serve`` then gets another identifier.
 
 A ublk device does not record which server or namespace it served, so
 ``serve`` also deletes a leftover device of another ublk server, such as

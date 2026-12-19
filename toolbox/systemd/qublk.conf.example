@@ -26,4 +26,5 @@ QUBLK_URI=0000:03:00.0
 # directly; keep it equal to the instance id so xnvme-qublk@1 uses xnvme-homi@1.
 # Id 0 means no server: a client given --homi-id 0 opens the controller itself,
 # so instance 0 cannot be paired.
+# --user-recovery: a restart after a crash takes over the device and its mounts.
 QUBLK_OPTS=--be upcie --homi-id 1 --nqueues 1 --qdepth 128

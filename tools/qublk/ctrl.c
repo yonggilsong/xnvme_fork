@@ -23,6 +23,8 @@
 #define CTRL_ADD_RETRY_US 20000
 #define CTRL_ADD_RETRY_MS 3000
 
+#define CTRL_END_UDATA 1 ///< user_data of END_USER_RECOVERY, which a cancel names
+
 // Returns an io_uring failure, printed; the command's own result is in '*res'
 static int
 ctrl_uring_cmd_res(int ctrl_fd, uint32_t cmd_op, const struct ublksrv_ctrl_cmd *cmd, int *res)
@@ -306,4 +308,127 @@ qublk_ctrl_del_dev_async(struct qublk_dev *dev)
 	};
 
 	return ctrl_uring_cmd_quiet(dev->ctrl_fd, UBLK_U_CMD_DEL_DEV_ASYNC, &cmd);
+}
+
+int
+qublk_ctrl_get_params(struct qublk_dev *dev, struct ublk_params *params)
+{
+	struct ublksrv_ctrl_cmd cmd = {
+		.dev_id = (uint32_t)dev->dev_id,
+		.queue_id = (uint16_t)-1,
+		.addr = (uint64_t)(uintptr_t)params,
+		.len = sizeof(*params),
+	};
+
+	// The kernel copies at most 'len' of the header in the buffer
+	memset(params, 0, sizeof(*params));
+	params->len = sizeof(*params);
+
+	return ctrl_uring_cmd_quiet(dev->ctrl_fd, UBLK_U_CMD_GET_PARAMS, &cmd);
+}
+
+int
+qublk_ctrl_start_recovery(struct qublk_dev *dev)
+{
+	struct ublksrv_ctrl_cmd cmd = {
+		.dev_id = (uint32_t)dev->dev_id,
+		.queue_id = (uint16_t)-1,
+	};
+
+	return ctrl_uring_cmd_quiet(dev->ctrl_fd, UBLK_U_CMD_START_USER_RECOVERY, &cmd);
+}
+
+/*
+ * END_USER_RECOVERY waits, interruptibly, for the FETCH of every tag. With
+ * SIGINT and SIGTERM blocked only SIGKILL would end that wait, so it is
+ * cancelled after 'timeout_ms'; the kernel then fails it with EINTR and
+ * leaves the device quiesced. Returns -ETIME then.
+ */
+int
+qublk_ctrl_end_recovery(struct qublk_dev *dev, unsigned int timeout_ms)
+{
+	struct ublksrv_ctrl_cmd cmd = {
+		.dev_id = (uint32_t)dev->dev_id,
+		.queue_id = (uint16_t)-1,
+		.data[0] = (uint64_t)getpid(),
+	};
+	struct __kernel_timespec ts = {
+		.tv_sec = timeout_ms / 1000,
+		.tv_nsec = (long long)(timeout_ms % 1000) * 1000000,
+	};
+	struct io_uring ring;
+	struct io_uring_params p = {
+		.flags = IORING_SETUP_SQE128 | IORING_SETUP_CQE32,
+	};
+	struct io_uring_sqe *sqe;
+	struct io_uring_cqe *cqe;
+	int rc, res = -ETIME;
+
+	rc = io_uring_queue_init_params(2, &ring, &p);
+	if (rc < 0) {
+		fprintf(stderr, "io_uring_queue_init_params(ctrl): %s\n", strerror(-rc));
+		return rc;
+	}
+
+	sqe = io_uring_get_sqe(&ring);
+	if (!sqe) {
+		io_uring_queue_exit(&ring);
+		return -ENOMEM;
+	}
+
+	io_uring_prep_rw(IORING_OP_URING_CMD, sqe, dev->ctrl_fd, NULL, 0, 0);
+	sqe->cmd_op = UBLK_U_CMD_END_USER_RECOVERY;
+	sqe->user_data = CTRL_END_UDATA;
+	memset(sqe->cmd, 0, 80);
+	memcpy(sqe->cmd, &cmd, sizeof(cmd));
+
+	rc = io_uring_submit(&ring);
+	if (rc < 0) {
+		fprintf(stderr, "io_uring_submit(END_USER_RECOVERY): %s\n", strerror(-rc));
+		io_uring_queue_exit(&ring);
+		return rc;
+	}
+
+	rc = io_uring_wait_cqe_timeout(&ring, &cqe, &ts);
+	if (rc == 0) {
+		res = cqe->res;
+		io_uring_cqe_seen(&ring, cqe);
+		io_uring_queue_exit(&ring);
+		return res;
+	}
+
+	// The cancel itself completes too; wait for both, bounded as well. Should
+	// the cancel not go out, the kernel cancels END_USER_RECOVERY on the exit
+	// of the ring instead, after this returns
+	sqe = io_uring_get_sqe(&ring);
+	if (!sqe) {
+		fprintf(stderr, "io_uring_get_sqe(cancel END_USER_RECOVERY): no entry\n");
+		io_uring_queue_exit(&ring);
+		return res;
+	}
+
+	io_uring_prep_rw(IORING_OP_ASYNC_CANCEL, sqe, -1, NULL, 0, 0);
+	sqe->addr = CTRL_END_UDATA;
+	sqe->user_data = CTRL_END_UDATA + 1;
+	rc = io_uring_submit(&ring);
+	if (rc < 0) {
+		fprintf(stderr, "io_uring_submit(cancel END_USER_RECOVERY): %s\n", strerror(-rc));
+		io_uring_queue_exit(&ring);
+		return res;
+	}
+
+	for (int n = 0; n < 2; n++) {
+		if (io_uring_wait_cqe_timeout(&ring, &cqe, &ts) < 0) {
+			break;
+		}
+		// It may also have ended on its own just as the wait did
+		if (cqe->user_data == CTRL_END_UDATA && cqe->res != -EINTR &&
+		    cqe->res != -ECANCELED) {
+			res = cqe->res;
+		}
+		io_uring_cqe_seen(&ring, cqe);
+	}
+
+	io_uring_queue_exit(&ring);
+	return res;
 }

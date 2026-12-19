@@ -1000,6 +1000,12 @@ static struct xnvme_cli_opt_attr xnvme_cli_opts[] = {
 		.descr = "Serve every active namespace of each controller URI",
 	},
 	{
+		.opt = XNVME_CLI_OPT_USER_RECOVERY,
+		.vtype = XNVME_CLI_OPT_VTYPE_NUM,
+		.name = "user-recovery",
+		.descr = "Create with UBLK_F_USER_RECOVERY; take over a crashed server's device",
+	},
+	{
 		.opt = XNVME_CLI_OPT_END,
 		.vtype = XNVME_CLI_OPT_VTYPE_NUM,
 		.name = "",
@@ -1758,6 +1764,9 @@ xnvme_cli_assign_arg(struct xnvme_cli *cli, struct xnvme_cli_opt_attr *opt_attr,
 		break;
 	case XNVME_CLI_OPT_ALL_NAMESPACES:
 		args->all_namespaces = true;
+		break;
+	case XNVME_CLI_OPT_USER_RECOVERY:
+		args->user_recovery = true;
 		break;
 	case XNVME_CLI_OPT_HOST_HEAP_SIZE:
 		args->host_heap_size = num;

@@ -43,7 +43,8 @@ ExecStart=@libexecdir@/xnvme-qublk serve $QUBLK_URI --dev-id %i $QUBLK_OPTS
 # process exists. Stop polling as soon as the process is gone, so a serve that
 # fails is not waited on. After a crash under load before kernel 6.15, the node
 # of the dead server stays until its requests time out, so the check passes on
-# it while serve still waits to delete the device.
+# it while serve still waits to delete the device. With --user-recovery the
+# node stays through a crash, so the check passes while serve takes it over.
 ExecStartPost=/bin/sh -c 'for i in $(seq 1 100); do [ -b /dev/ublkb%i ] && exit 0; kill -0 $$MAINPID 2>/dev/null || exit 1; sleep 0.1; done; echo "ublk device did not appear"; exit 1'
 
 # Users of the block device lose it if this dies, so come back, but do not
