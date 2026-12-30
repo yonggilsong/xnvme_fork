@@ -155,6 +155,12 @@ A request that fails before it reaches the device gets its reason instead. As
 in the kernel, each queue prints at most 10 lines in 5 seconds, and reports how
 many it suppressed before its next line.
 
+A failed command without Do Not Retry is sent again up to 5 times, as the
+kernel NVMe driver does, on a backend that passes NVMe commands through
+(listed above). Failfast requests, such as readahead, and zone reports are not
+sent again. A retried request prints its line once, after the last try. **qublk** neither enables ACRE nor waits for the delay that CRD asks
+for.
+
 Zoned namespaces
 ================
 
