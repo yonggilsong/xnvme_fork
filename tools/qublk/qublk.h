@@ -26,6 +26,11 @@
  */
 #define QUBLK_WRITE_ZEROES_MAX_LBAS (1u << 16)
 
+/**
+ * The most times a failed command is sent again, as the kernel's nvme_max_retries
+ */
+#define QUBLK_MAX_RETRIES 5
+
 // User copy (kernel 6.5) ABI for older headers; GET_FEATURES says whether the kernel has it
 #ifndef UBLK_F_USER_COPY
 #define UBLK_F_USER_COPY (1UL << 7)
@@ -46,6 +51,10 @@ struct qublk_io {
 	struct qublk_queue *q;
 	uint64_t zone_append_lba; ///< Sector a zone append landed on, else 0
 	uint8_t err_logged;       ///< The request's failure is printed or counted as suppressed
+
+	// Sending a failed command again (io.c)
+	uint8_t retries;             ///< Times the command was sent again
+	struct qublk_io *retry_next; ///< Next on the thread's retry list
 };
 
 struct qublk_queue {
@@ -73,6 +82,7 @@ struct qublk_thread {
 	sem_t *io_ready;
 	pthread_t tid;
 	int init_rc;
+	struct qublk_io *retry; ///< Requests to send again, linked by 'retry_next'
 };
 
 struct qublk_dev {
@@ -115,6 +125,8 @@ struct qublk_dev {
 
 	uint8_t cuse;                   ///< Set while /dev/ublkb<dev_id>-nvme is served
 	struct xnvme_cuse cuse_session; ///< The CUSE session serving it
+
+	uint8_t passes_nvme; ///< The backend passes NVMe commands through (main.c)
 };
 
 #endif

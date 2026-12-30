@@ -339,9 +339,12 @@ qublk_zoned_dispatch(struct qublk_queue *q, struct qublk_io *io, struct xnvme_cm
 				ctx->cmd.znd.append.fua = 1;
 			}
 
-			rc = qublk_io_user_copy_in(q, io, (size_t)bytes);
-			if (rc) {
-				return rc;
+			// A retry sends what the buffer still holds
+			if (!io->retries) {
+				rc = qublk_io_user_copy_in(q, io, (size_t)bytes);
+				if (rc) {
+					return rc;
+				}
 			}
 
 			return xnvme_znd_append(ctx, nsid, slba, nlb, io->buf, NULL);

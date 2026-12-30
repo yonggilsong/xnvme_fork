@@ -348,6 +348,54 @@ log_status(struct qublk_queue *q, struct qublk_io *io, const struct xnvme_cmd_ct
 		(status & XNVME_SPEC_CQE_STATUS_DNR) ? " DNR" : "", result, strerror(-result));
 }
 
+/*
+ * Whether a failed command is sent again, as the kernel's nvme_decide_disposition()
+ * without the delay of CRD. Only a passthru backend gives the device's status
+ * unretried, and SCT 7 is an errno xNVMe records; a zone report is a failfast
+ * command in the kernel, but ublk does not flag it.
+ */
+static int
+may_retry(const struct qublk_io *io, const struct xnvme_cmd_ctx *ctx)
+{
+	const struct qublk_dev *dev = io->q->dev;
+	uint16_t status = ctx->cpl.status;
+
+	if (!dev->passes_nvme || dev->stop || io->retries >= QUBLK_MAX_RETRIES) {
+		return 0;
+	}
+
+	if ((status & XNVME_SPEC_CQE_STATUS_DNR) ||
+	    xnvme_bits_get(status, XNVME_SPEC_CQE_STATUS_SCT) == XNVME_STATUS_CODE_TYPE_VENDOR) {
+		return 0;
+	}
+
+	if (io->iod->op_flags &
+	    (UBLK_IO_F_FAILFAST_DEV | UBLK_IO_F_FAILFAST_TRANSPORT | UBLK_IO_F_FAILFAST_DRIVER)) {
+		return 0;
+	}
+
+#ifdef QUBLK_ZONED_ENABLED
+	if (ublksrv_get_op(io->iod) == UBLK_IO_OP_REPORT_ZONES) {
+		return 0;
+	}
+#endif
+
+	return 1;
+}
+
+// The ring holds one SQE per tag and each tag has at most one commit pending,
+// so this cannot fail by sizing; if it does anyway, stop the device rather
+// than leave the request uncommitted and the block layer waiting on it forever
+static void
+commit(struct qublk_queue *q, struct qublk_io *io, int result)
+{
+	if (submit_commit_and_fetch(q, io, result) < 0) {
+		fprintf(stderr, "qublk: dev%d q%d tag %u: no SQE for commit\n", q->dev->dev_id,
+			q->q_id, io->tag);
+		q->dev->stop = 1;
+	}
+}
+
 static void
 on_xnvme_complete(struct xnvme_cmd_ctx *ctx, void *opaque)
 {
@@ -358,6 +406,15 @@ on_xnvme_complete(struct xnvme_cmd_ctx *ctx, void *opaque)
 
 	if (xnvme_cmd_ctx_cpl_status(ctx)) {
 		result = nvme_status_errno(ctx);
+		if (may_retry(io, ctx)) {
+			// Sent again from io_loop(), not from within the completion
+			io->retries++;
+			io->retry_next = q->thread->retry;
+			q->thread->retry = io;
+			xnvme_queue_put_cmd_ctx(q->xq, ctx);
+			return;
+		}
+
 		log_status(q, io, ctx, result);
 	} else {
 		if (op == UBLK_IO_OP_READ || op == UBLK_IO_OP_WRITE) {
@@ -379,15 +436,7 @@ on_xnvme_complete(struct xnvme_cmd_ctx *ctx, void *opaque)
 	}
 
 	xnvme_queue_put_cmd_ctx(q->xq, ctx);
-	// The ring holds one SQE per tag and each tag has at most one commit
-	// pending, so this cannot fail by sizing; if it does anyway, stop the
-	// device rather than leave the request uncommitted and the block
-	// layer waiting on it forever
-	if (submit_commit_and_fetch(q, io, result) < 0) {
-		fprintf(stderr, "qublk: dev%d q%d tag %u: no SQE for commit\n", q->dev->dev_id,
-			q->q_id, io->tag);
-		q->dev->stop = 1;
-	}
+	commit(q, io, result);
 }
 
 static int
@@ -468,8 +517,9 @@ dispatch(struct qublk_queue *q, struct qublk_io *io)
 			ctx->cmd.nvm.fua = 1;
 		}
 
-		// The data to write is fetched from the kernel before the command is submitted
-		if (dev->user_copy) {
+		// The data to write is fetched from the kernel before the command is
+		// submitted; a retry sends what the buffer still holds
+		if (dev->user_copy && !io->retries) {
 			rc = qublk_io_user_copy_in(q, io, (size_t)bytes);
 			if (rc) {
 				break;
@@ -545,13 +595,28 @@ dispatch(struct qublk_queue *q, struct qublk_io *io)
 }
 
 static int
+dispatch_wait(struct qublk_thread *t, struct qublk_queue *q, struct qublk_io *io)
+{
+	int rc = dispatch(q, io);
+
+	while (rc == -EBUSY || rc == -EAGAIN) {
+		// -EBUSY is a full xnvme queue, cured by poking it; -EAGAIN
+		// is an exhausted io_uring SQ, cured only by submitting it
+		xnvme_queue_poke(q->xq, 0);
+		io_uring_submit(&t->ring);
+		rc = dispatch(q, io);
+	}
+
+	return rc;
+}
+
+static int
 handle_ublk_cqe(struct qublk_thread *t, struct io_uring_cqe *cqe)
 {
 	struct qublk_queue *q;
 	struct qublk_io *io;
 	uint64_t slot = cqe->user_data >> 16;
 	uint16_t tag = (uint16_t)cqe->user_data;
-	int rc;
 
 	if (slot >= t->nqueues || tag >= t->queues[slot]->depth) {
 		fprintf(stderr, "qublk: bogus user_data 0x%llx in cqe\n",
@@ -565,16 +630,8 @@ handle_ublk_cqe(struct qublk_thread *t, struct io_uring_cqe *cqe)
 	if (cqe->res == UBLK_IO_RES_OK) {
 		// A new request; a retry below keeps the flag (see qublk_io_log_fail())
 		io->err_logged = 0;
-		rc = dispatch(q, io);
-		while (rc == -EBUSY || rc == -EAGAIN) {
-			// -EBUSY is a full xnvme queue, cured by poking it; -EAGAIN
-			// is an exhausted io_uring SQ, cured only by submitting it
-			xnvme_queue_poke(q->xq, 0);
-			io_uring_submit(&t->ring);
-			rc = dispatch(q, io);
-		}
-
-		return rc;
+		io->retries = 0;
+		return dispatch_wait(t, q, io);
 	}
 
 	if (cqe->res == UBLK_IO_RES_ABORT || cqe->res == -ENODEV) {
@@ -815,6 +872,25 @@ thread_reap(struct qublk_thread *t)
 	return count;
 }
 
+// Send again what on_xnvme_complete() put on the retry list. Returns how many it took
+static unsigned
+thread_retry(struct qublk_thread *t)
+{
+	struct qublk_io *io = t->retry;
+	unsigned count = 0;
+
+	// Taken whole, as a poke in dispatch_wait() may add to it
+	t->retry = NULL;
+	for (; io; count++) {
+		struct qublk_io *next = io->retry_next;
+
+		dispatch_wait(t, io->q, io);
+		io = next;
+	}
+
+	return count;
+}
+
 static void
 io_loop(struct qublk_thread *t)
 {
@@ -835,7 +911,7 @@ io_loop(struct qublk_thread *t)
 		 * re-checks the devices' 'stop' -- shutdown sets it from another
 		 * thread without posting a CQE here.
 		 */
-		if (thread_outstanding(t) == 0) {
+		if (thread_outstanding(t) == 0 && !t->retry) {
 			io_uring_submit_and_wait_timeout(&t->ring, &cqe, 1, &idle_ts, NULL);
 		} else {
 			io_uring_submit_and_get_events(&t->ring);
@@ -843,6 +919,7 @@ io_loop(struct qublk_thread *t)
 
 		thread_reap(t);
 		thread_poke(t);
+		thread_retry(t);
 	}
 
 	/* Drain: keep pumping until xnvme queues empty and no more ublk CQEs. */
@@ -850,7 +927,8 @@ io_loop(struct qublk_thread *t)
 		io_uring_submit_and_get_events(&t->ring);
 		count = thread_reap(t);
 		xp = thread_poke(t);
-		if (thread_outstanding(t) == 0 && count == 0 && xp == 0) {
+		count += thread_retry(t);
+		if (thread_outstanding(t) == 0 && count == 0 && xp == 0 && !t->retry) {
 			idle++;
 		} else {
 			idle = 0;

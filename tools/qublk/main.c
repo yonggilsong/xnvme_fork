@@ -270,6 +270,7 @@ dev_init(struct qublk_dev *dev, uint32_t want_max_io)
 
 	ctrlr = xnvme_dev_get_ctrlr(dev->xdev);
 	passes_nvme = backend_passes_nvme(dev->xdev);
+	dev->passes_nvme = passes_nvme;
 	dev->has_vwc =
 		ctrlr ? (uint8_t)xnvme_bits_get(ctrlr->vwc, XNVME_SPEC_IDFY_CTRLR_VWC_PRESENT) : 1;
 	dev->has_fua = backend_honours_fua(dev->xdev);
